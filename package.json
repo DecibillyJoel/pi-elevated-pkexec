@@ -1,0 +1,37 @@
+{
+  "name": "pi-elevated-pkexec",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Interactive pkexec approval window for pi: run one bash script as root after the user reviews and accepts it.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DecibillyJoel/pi-elevated-pkexec.git"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "keywords": [
+    "pi-extension",
+    "pi-package",
+    "pkexec",
+    "polkit",
+    "elevation"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/elevated-pkexec/index.ts"
+    ]
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@earendil-works/pi-tui": "^1.6.0",
+    "typescript": "^6.0.3"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
