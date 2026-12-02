@@ -28,6 +28,9 @@ type Decision = "accept" | "modify" | "request" | "deny";
 
 const DENIED_TEXT = "Denied. Nothing was run.";
 
+/** pkexec returns 126 when the user dismisses the authorization dialog. */
+const DISMISSED_EXIT_CODE = 126;
+
 /** Return a code fence that the script cannot close by accident. */
 function codeFence(script: string): string {
 	const runs = script.match(/`+/g) ?? [];
@@ -35,9 +38,11 @@ function codeFence(script: string): string {
 	return "`".repeat(Math.max(3, longest + 1));
 }
 
-/** Escape sequences a terminal would interpret, plus stray C0 control bytes. */
-const ANSI_SEQUENCE = /\x1b\[[0-9;]*[A-Za-z]/g;
-const C0_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/g;
+/** Escape sequences a terminal would interpret, plus stray control bytes.
+ * C0 covers U+0000 to U+001F. C1 covers U+0080 to U+009F, and U+009B is the
+ * single-byte form of CSI, so a whole sequence can start with it. */
+const ANSI_SEQUENCE = /(?:\x1b\[|\u009b)[0-9;]*[A-Za-z]/g;
+const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f\u0080-\u009f]/g;
 
 type SanitizedText = { text: string; stripped: boolean };
 
@@ -47,30 +52,32 @@ type SanitizedText = { text: string; stripped: boolean };
  * command. Newlines and tabs are kept.
  */
 function sanitizeText(raw: string): SanitizedText {
-	const text = raw.replace(ANSI_SEQUENCE, "").replace(C0_CONTROL, "");
+	const text = raw.replace(ANSI_SEQUENCE, "").replace(CONTROL_CHARS, "");
 	return { text, stripped: text !== raw };
 }
 
-/** Approval window: reason, working directory, script, and the three actions. */
+/** Approval window: reason, working directory, script, and the four actions. */
 class ApprovalView implements Component {
 	private readonly box = new Box(1, 1);
 	private readonly list: SelectList;
 	private readonly requestRender: () => void;
+	private readonly done: (decision: Decision) => void;
 	private finished = false;
 
 	constructor(
 		script: SanitizedText,
 		reason: SanitizedText,
-		cwd: string,
+		cwd: SanitizedText,
 		theme: Theme,
 		requestRender: () => void,
-		finish: (decision: Decision) => void,
+		done: (decision: Decision) => void,
 	) {
 		this.requestRender = requestRender;
+		this.done = done;
 
 		this.box.addChild(new Text(theme.fg("accent", theme.bold("Run a privileged command?")), 0, 0));
 		this.box.addChild(new Text(theme.fg("text", `Reason: ${reason.text}`), 0, 1));
-		this.box.addChild(new Text(theme.fg("muted", `Working directory: ${cwd}`), 0, 0));
+		this.box.addChild(new Text(theme.fg("muted", `Working directory: ${cwd.text}`), 0, 0));
 		this.box.addChild(new Text(theme.fg("muted", "Script for: pkexec /bin/bash <file>"), 0, 0));
 
 		const fence = codeFence(script.text);
@@ -79,6 +86,7 @@ class ApprovalView implements Component {
 		const stripped: string[] = [];
 		if (reason.stripped) stripped.push("reason");
 		if (script.stripped) stripped.push("script");
+		if (cwd.stripped) stripped.push("working directory");
 		if (stripped.length > 0) {
 			this.box.addChild(
 				new Text(
@@ -110,15 +118,15 @@ class ApprovalView implements Component {
 			3,
 			getSelectListTheme(),
 		);
-		this.list.onSelect = (item) => this.finish(finish, item.value as Decision);
-		this.list.onCancel = () => this.finish(finish, "deny");
+		this.list.onSelect = (item) => this.settle(item.value as Decision);
+		this.list.onCancel = () => this.settle("deny");
 		this.box.addChild(this.list);
 		this.box.addChild(new Text(theme.fg("dim", "up/down move, enter confirms, escape denies"), 0, 1));
 	}
 
-	private finish(finish: (decision: Decision) => void, decision: Decision): void {
+	private settle(decision: Decision): void {
 		this.finished = true;
-		finish(decision);
+		this.done(decision);
 	}
 
 	render(width: number): readonly string[] {
@@ -203,6 +211,7 @@ export default function (pi: ExtensionAPI) {
 				// The window must show the directory the script will run in, so a
 				// relative path in the script cannot resolve somewhere unseen.
 				const cwd = process.cwd();
+				const shownCwd = sanitizeText(cwd);
 				const reason = sanitizeText(params.reason);
 				let script = sanitizeText(params.script);
 				let edited = false;
@@ -210,7 +219,7 @@ export default function (pi: ExtensionAPI) {
 				for (;;) {
 					const decision = await ctx.ui.custom<Decision>(
 						(tui, theme, _keybindings, done) =>
-							new ApprovalView(script, reason, cwd, theme, () => tui.requestRender(), done),
+							new ApprovalView(script, reason, shownCwd, theme, () => tui.requestRender(), done),
 						{ blocked: { kind: "permission", message: "Approve a privileged command" } },
 					);
 
@@ -269,6 +278,21 @@ export default function (pi: ExtensionAPI) {
 
 					try {
 						const result = await runPrivileged(pi, script.text, cwd, signal);
+						// A dismissed dialog is the user's decision, not a tool failure.
+						if (result.exitCode === DISMISSED_EXIT_CODE) {
+							return {
+								content: [
+									{
+										type: "text",
+										text:
+											`Nothing ran: pkexec returned ${DISMISSED_EXIT_CODE}, so the authorization dialog was dismissed or not approved.\n\n` +
+											result.output,
+									},
+								],
+								details: { decision: "accept", edited, exitCode: result.exitCode, dismissed: true },
+								isError: false,
+							};
+						}
 						return {
 							content: [{ type: "text", text: result.output }],
 							details: { decision: "accept", edited, exitCode: result.exitCode },

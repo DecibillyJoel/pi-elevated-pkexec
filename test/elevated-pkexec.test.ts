@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import register from "../extensions/elevated-pkexec/index.ts";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 
 interface ToolResult {
 	content: Array<{ type: string; text: string }>;
@@ -30,8 +33,16 @@ interface Harness {
 
 type PiHost = Parameters<typeof register>[0];
 
+interface ExecResult {
+	stdout: string;
+	stderr: string;
+	code: number;
+	killed: boolean;
+	truncated: boolean;
+}
+
 /** Load the extension against a fake host and capture the registered tool. */
-function loadExtension(): Harness {
+function loadExtension(execResult?: Partial<ExecResult>): Harness {
 	const execCalls: ExecCall[] = [];
 	let registered: Tool | undefined;
 
@@ -44,7 +55,7 @@ function loadExtension(): Harness {
 			const path = args[1];
 			const script = path === undefined ? null : readFileSync(path, "utf8");
 			execCalls.push({ command, args, script });
-			return { stdout: "0\n", stderr: "", code: 0, killed: false, truncated: false };
+			return { stdout: "0\n", stderr: "", code: 0, killed: false, truncated: false, ...execResult };
 		},
 	};
 
@@ -83,6 +94,33 @@ function tuiContext(decisions: Array<string | undefined>, options?: { editor?: (
 
 function textOf(result: ToolResult): string {
 	return result.content.map((part) => part.text).join("\n");
+}
+
+/** A TUI context that renders the approval window once and returns one decision. */
+function renderContext(decision: string, rendered: string[]) {
+	return {
+		mode: "tui",
+		ui: {
+			custom: async (
+				factory: (
+					tui: { requestRender: () => void },
+					theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+					keybindings: undefined,
+					done: (value: string) => void,
+				) => { render(width: number): readonly string[] },
+			) => {
+				const tui = { requestRender() {} };
+				// The Markdown component reads the active theme, so load one first.
+				initTheme();
+				const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+				const component = factory(tui, theme, undefined, () => {});
+				rendered.push(component.render(100).join("\n"));
+				return decision;
+			},
+			editor: async () => undefined,
+			input: async () => undefined,
+		},
+	};
 }
 
 async function run(tool: Tool, params: { script: string; reason: string }, context: unknown, signal?: AbortSignal): Promise<ToolResult> {
@@ -163,6 +201,60 @@ test("runs nothing when the call is already aborted", async () => {
 	assert.match(textOf(result), /^Cancelled: the tool call was aborted/);
 	assert.deepEqual(result.details, { refused: true, reason: "aborted" });
 	assert.equal(execCalls.length, 0);
+});
+
+test("strips C1 control sequences from the script", async () => {
+	const { tool, execCalls } = loadExtension();
+	await run(tool, { script: "\u009b31mid -u\u009b0m", reason: "test" }, tuiContext(["accept"]));
+
+	const call = execCalls[0];
+	if (call === undefined) throw new Error("no exec call");
+	assert.equal(call.script, "id -u\n", "a single-byte CSI must not survive into the script");
+});
+
+test("the approval window shows a sanitized working directory", async () => {
+	const base = mkdtempSync(join(tmpdir(), "pkexec-cwd-"));
+	const weird = join(base, "root\u009b31m");
+	mkdirSync(weird);
+	const before = process.cwd();
+	process.chdir(weird);
+
+	try {
+		const { tool, execCalls } = loadExtension();
+		const rendered: string[] = [];
+		await run(tool, { script: "id -u", reason: "test" }, renderContext("deny", rendered));
+
+		const window = rendered.join("\n");
+		assert.match(window, /Working directory:/);
+		assert.equal(window.includes("\u009b"), false, "the window must not carry a C1 control byte");
+		assert.equal(execCalls.length, 0);
+	} finally {
+		process.chdir(before);
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("a dismissed authorization is a user decision, not a tool error", async () => {
+	const { tool, execCalls } = loadExtension({
+		code: 126,
+		stdout: "",
+		stderr: "Error executing command as another user: Not authorized\n",
+	});
+	const result = await run(tool, { script: "id -u", reason: "test" }, tuiContext(["accept"]));
+
+	assert.equal(execCalls.length, 1);
+	assert.match(textOf(result), /126/);
+	assert.match(textOf(result), /dismissed/i);
+	assert.equal(result.isError, false, "a dismissed dialog is not a tool failure");
+	assert.equal(result.details?.exitCode, 126);
+});
+
+test("a non-zero exit that is not a dismissal stays a tool error", async () => {
+	const { tool } = loadExtension({ code: 1, stdout: "", stderr: "boom\n" });
+	const result = await run(tool, { script: "false", reason: "test" }, tuiContext(["accept"]));
+
+	assert.equal(result.isError, true);
+	assert.equal(result.details?.exitCode, 1);
 });
 
 test("accept runs the sanitized script through pkexec and removes the temp file", async () => {

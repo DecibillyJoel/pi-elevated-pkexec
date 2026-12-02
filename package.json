@@ -1,7 +1,6 @@
 {
   "name": "pi-elevated-pkexec",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
   "license": "MIT",
   "description": "Interactive pkexec approval window for pi: run one bash script as root after the user reviews and accepts it.",
   "type": "module",
