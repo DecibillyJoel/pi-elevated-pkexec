@@ -21,8 +21,19 @@ import {
 	type ExtensionAPI,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Markdown, SelectList, Text, type Component } from "@earendil-works/pi-tui";
+import {
+	Box,
+	Key,
+	Markdown,
+	SelectList,
+	Text,
+	matchesKey,
+	type Component,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { nextOffset, scrollIndicator, viewportBudget, visibleWindow, wheelDelta } from "./viewport.js";
 
 type Decision = "accept" | "modify" | "request" | "deny";
 
@@ -59,20 +70,31 @@ function sanitizeText(raw: string): SanitizedText {
 /** Approval window: reason, working directory, script, and the four actions. */
 class ApprovalView implements Component {
 	private readonly box = new Box(1, 1);
+	private readonly body: Markdown;
 	private readonly list: SelectList;
+	private readonly status: Text;
+	private readonly terminalRows: () => number;
 	private readonly requestRender: () => void;
 	private readonly done: (decision: Decision) => void;
 	private finished = false;
+	private offset = 0;
+	private bodyLines: string[] = [];
+	private bodyWidth = 0;
+
+	/** Take the viewport keys so the transcript does not scroll behind the window. */
+	capturesViewportInput = true;
 
 	constructor(
 		script: SanitizedText,
 		reason: SanitizedText,
 		cwd: SanitizedText,
 		theme: Theme,
+		terminalRows: () => number,
 		requestRender: () => void,
 		done: (decision: Decision) => void,
 	) {
 		this.requestRender = requestRender;
+		this.terminalRows = terminalRows;
 		this.done = done;
 
 		this.box.addChild(new Text(theme.fg("accent", theme.bold("Run a privileged command?")), 0, 0));
@@ -81,24 +103,17 @@ class ApprovalView implements Component {
 		this.box.addChild(new Text(theme.fg("muted", "Script for: pkexec /bin/bash <file>"), 0, 0));
 
 		const fence = codeFence(script.text);
-		this.box.addChild(new Markdown(`${fence}bash\n${script.text}\n${fence}`, 0, 1, getMarkdownTheme()));
-
 		const stripped: string[] = [];
 		if (reason.stripped) stripped.push("reason");
 		if (script.stripped) stripped.push("script");
 		if (cwd.stripped) stripped.push("working directory");
-		if (stripped.length > 0) {
-			this.box.addChild(
-				new Text(
-					theme.fg(
-						"warning",
-						`Escape sequences and control characters removed from the ${stripped.join(" and ")}.`,
-					),
-					0,
-					1,
-				),
-			);
-		}
+		const warning =
+			stripped.length === 0
+				? ""
+				: `Escape sequences and control characters removed from the ${stripped.join(" and ")}.`;
+		const code = `${fence}bash\n${script.text}\n${fence}`;
+		this.body = new Markdown(warning === "" ? code : `${warning}\n\n${code}`, 0, 1, getMarkdownTheme());
+		this.box.addChild(this.body);
 
 		this.list = new SelectList(
 			[
@@ -121,7 +136,15 @@ class ApprovalView implements Component {
 		this.list.onSelect = (item) => this.settle(item.value as Decision);
 		this.list.onCancel = () => this.settle("deny");
 		this.box.addChild(this.list);
-		this.box.addChild(new Text(theme.fg("dim", "up/down move, enter confirms, escape denies"), 0, 1));
+		this.status = new Text("", 0, 0);
+		this.box.addChild(this.status);
+		this.box.addChild(
+			new Text(
+				theme.fg("dim", "up/down move, enter confirms, escape denies, pgup/pgdn scrolls the script"),
+				0,
+				1,
+			),
+		);
 	}
 
 	private settle(decision: Decision): void {
@@ -129,17 +152,86 @@ class ApprovalView implements Component {
 		this.done(decision);
 	}
 
+	private viewportHeight(): number {
+		return viewportBudget(this.terminalRows());
+	}
+
+	/** Paint the body once at the dialog width, then show only the window slice. */
+	private paintBody(width: number): void {
+		const bodyWidth = Math.max(1, width - 2);
+		if (this.bodyLines.length > 0 && this.bodyWidth === bodyWidth) return;
+		this.bodyWidth = bodyWidth;
+		this.bodyLines = [...this.body.render(bodyWidth)];
+	}
+
+	private describeWindow(): string {
+		const window = visibleWindow(this.bodyLines.length, this.viewportHeight(), this.offset);
+		return scrollIndicator(window.start, window.end, this.bodyLines.length);
+	}
+
+	private scroll(delta: number): void {
+		this.paintBody(this.bodyWidth === 0 ? 80 : this.bodyWidth + 2);
+		this.offset = nextOffset(this.offset, delta, this.bodyLines.length, this.viewportHeight());
+		this.status.setText(this.describeWindow());
+	}
+
 	render(width: number): readonly string[] {
-		return this.box.render(width);
+		this.paintBody(width);
+		const viewport = this.viewportHeight();
+		const window = visibleWindow(this.bodyLines.length, viewport, this.offset);
+		this.offset = window.start;
+		this.status.setText(this.describeWindow());
+
+		const lines: string[] = [];
+		for (const child of this.box.children) {
+			if (child === this.body) {
+				for (const line of this.bodyLines.slice(window.start, window.end)) lines.push(` ${line}`);
+				continue;
+			}
+			lines.push(...child.render(width));
+		}
+		return lines;
 	}
 
 	handleInput(data: string): void {
+		const page = Math.max(1, this.viewportHeight() - 1);
+		if (matchesKey(data, Key.pageUp)) {
+			this.scroll(-page);
+			this.requestRender();
+			return;
+		}
+		if (matchesKey(data, Key.pageDown)) {
+			this.scroll(page);
+			this.requestRender();
+			return;
+		}
+		if (matchesKey(data, Key.home)) {
+			this.scroll(-Number.MAX_SAFE_INTEGER);
+			this.requestRender();
+			return;
+		}
+		if (matchesKey(data, Key.end)) {
+			this.scroll(Number.MAX_SAFE_INTEGER);
+			this.requestRender();
+			return;
+		}
 		this.list.handleInput(data);
 		if (!this.finished) this.requestRender();
 	}
 
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		const delta = wheelDelta(event);
+		if (delta !== 0) {
+			this.scroll(delta);
+			this.requestRender();
+			return { handled: true };
+		}
+		return this.box.handleMouse(event);
+	}
+
 	invalidate(): void {
 		this.box.invalidate();
+		this.bodyLines = [];
 	}
 }
 
@@ -219,7 +311,15 @@ export default function (pi: ExtensionAPI) {
 				for (;;) {
 					const decision = await ctx.ui.custom<Decision>(
 						(tui, theme, _keybindings, done) =>
-							new ApprovalView(script, reason, shownCwd, theme, () => tui.requestRender(), done),
+							new ApprovalView(
+								script,
+								reason,
+								shownCwd,
+								theme,
+								() => tui.terminal?.rows ?? 30,
+								() => tui.requestRender(),
+								done,
+							),
 						{ blocked: { kind: "permission", message: "Approve a privileged command" } },
 					);
 

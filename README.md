@@ -31,6 +31,8 @@ The tool writes the script to a `0700` file in the temp directory. It runs `pkex
 
 The window offers four actions. Use the arrow keys to move, enter to confirm, and escape to deny.
 
+The script scrolls in a fixed viewport of 3 to 20 lines. The viewport shows the visible line range, for example `lines 1-18 of 204`. Use page up, page down, home, and end to move. The mouse wheel also scrolls. The list keeps its four actions visible at all times.
+
 - `Accept and run` runs the script.
 - `Modify / View in editor` opens an editor. The window then shows the edited script again.
 - `Request changes` asks the user for a message. Nothing runs. The tool returns the message so the agent can revise the script.

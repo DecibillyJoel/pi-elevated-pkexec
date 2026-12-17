@@ -1,10 +1,27 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import register from "../extensions/elevated-pkexec/index.ts";
+
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier.startsWith(".") && specifier.endsWith(".js")) {
+			try {
+				return nextResolve(specifier, context);
+			} catch {
+				return nextResolve(`${specifier.slice(0, -3)}.ts`, context);
+			}
+		}
+		return nextResolve(specifier, context);
+	},
+});
+
 import { initTheme } from "@earendil-works/pi-coding-agent";
+
+// Static imports are hoisted, so the hook must run before the dynamic import below.
+const { default: register } = await import("../extensions/elevated-pkexec/index.ts");
 
 interface ToolResult {
 	content: Array<{ type: string; text: string }>;
@@ -109,7 +126,7 @@ function renderContext(decision: string, rendered: string[]) {
 					done: (value: string) => void,
 				) => { render(width: number): readonly string[] },
 			) => {
-				const tui = { requestRender() {} };
+				const tui = { requestRender() {}, terminal: { rows: 30, columns: 100 } };
 				// The Markdown component reads the active theme, so load one first.
 				initTheme();
 				const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -275,4 +292,54 @@ test("accept runs the sanitized script through pkexec and removes the temp file"
 	assert.equal(existsSync(path), false, "the temp script must be removed");
 	assert.equal(result.details?.exitCode, 0);
 	assert.equal(result.isError, false);
+});
+
+test("the approval window renders a large script within the viewport", async () => {
+	const lines = Array.from({ length: 200 }, (_value, index) => `echo line-${index}`).join("\n");
+	const rendered: string[] = [];
+	const { tool } = loadExtension();
+	await run(tool, { script: lines, reason: "test" }, renderContext("deny", rendered));
+
+	const output = rendered[0];
+	if (output === undefined) throw new Error("no rendered output");
+	const outputLines = output.split("\n");
+	assert.ok(outputLines.length < 60, `the window must stay small, got ${outputLines.length} lines`);
+	assert.match(output, /lines 1-\d+ of \d+/);
+});
+
+test("pageDown scrolls the script window without denying", async () => {
+	const lines = Array.from({ length: 200 }, (_value, index) => `echo line-${index}`).join("\n");
+	const decisions: string[] = [];
+	const { tool } = loadExtension();
+	const context = {
+		mode: "tui",
+		ui: {
+			custom: async (
+				factory: (
+					tui: { requestRender: () => void; terminal: { rows: number; columns: number } },
+					theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+					keybindings: undefined,
+					done: (value: string) => void,
+				) => { render(width: number): readonly string[]; handleInput?(data: string): void },
+			) => {
+				initTheme();
+				const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+				const component = factory(
+					{ requestRender() {}, terminal: { rows: 30, columns: 100 } },
+					theme,
+					undefined,
+					(value: string) => decisions.push(value),
+				);
+				const before = component.render(100).join("\n");
+				component.handleInput?.("\u001b[6~");
+				const after = component.render(100).join("\n");
+				assert.notEqual(before, after, "pageDown must move the window");
+				assert.equal(decisions.length, 0, "pageDown must not decide");
+				return "deny";
+			},
+			editor: async () => undefined,
+			input: async () => undefined,
+		},
+	};
+	await run(tool, { script: lines, reason: "test" }, context);
 });
