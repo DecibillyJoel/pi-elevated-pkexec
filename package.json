@@ -25,12 +25,15 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@earendil-works/pi-tui": "^1.6.0",
     "typescript": "^6.0.3"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
+  },
+  "overrides": {
+    "semver": "^7.8.6"
   }
 }
